@@ -13,15 +13,32 @@ const KEYBOARD = {
   resize_keyboard: true
 };
 
-async function send(env, chatId, message, keyboard = KEYBOARD) {
-  return fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text: message,
-      reply_markup: keyboard
-    })
+async function telegram(env, method, data) {
+  return fetch(
+    `https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data)
+    }
+  );
+}
+
+async function send(env, chatId, text, markup = KEYBOARD) {
+  return telegram(env, "sendMessage", {
+    chat_id: chatId,
+    text,
+    reply_markup: markup
+  });
+}
+
+async function adminMenu(env, chatId) {
+  return send(env, chatId, "🖤 لوحة تحكم ONYX\n\nاختر القسم المطلوب:", {
+    inline_keyboard: [
+      [{ text: "👥 إدارة اللاعبين", callback_data: "players" }],
+      [{ text: "📊 الإحصائيات", callback_data: "stats" }],
+      [{ text: "💳 الطلبات المعلقة", callback_data: "pending" }]
+    ]
   });
 }
 
@@ -78,8 +95,109 @@ export default {
 
     try {
       const update = await request.json();
-      const message = update.message;
 
+      // أزرار لوحة الإدارة
+      if (update.callback_query) {
+        const q = update.callback_query;
+        const userId = String(q.from.id);
+        const chatId = q.message.chat.id;
+
+        await telegram(env, "answerCallbackQuery", {
+          callback_query_id: q.id
+        });
+
+        if (userId !== String(env.ADMIN_ID)) {
+          return new Response("OK");
+        }
+
+        if (q.data === "players") {
+          const result = await env.DB.prepare(`
+            SELECT user_id, first_name, username
+            FROM users
+            ORDER BY joined_at DESC
+            LIMIT 10
+          `).all();
+
+          let output = "👥 آخر 10 لاعبين مسجلين:\n\n";
+
+          for (const p of result.results || []) {
+            output += `👤 ${p.first_name || "بدون اسم"}\n🆔 ${p.user_id}\n`;
+            output += `Username: ${p.username || "غير متوفر"}\n\n`;
+          }
+
+          if (!result.results?.length) {
+            output += "لا يوجد لاعبون.";
+          }
+
+          await send(env, chatId, output, {
+            inline_keyboard: [
+              [{ text: "🔄 تحديث القائمة", callback_data: "players" }],
+              [{ text: "⬅️ رجوع", callback_data: "home" }]
+            ]
+          });
+        }
+
+        if (q.data === "stats") {
+          const users = await env.DB.prepare(
+            "SELECT COUNT(*) AS total FROM users"
+          ).first();
+
+          const refs = await env.DB.prepare(
+            "SELECT COUNT(*) AS total FROM referrals"
+          ).first();
+
+          const pending = await env.DB.prepare(
+            "SELECT COUNT(*) AS total FROM transactions WHERE status = 'pending'"
+          ).first();
+
+          await send(
+            env,
+            chatId,
+            `📊 إحصائيات ONYX\n\n👥 اللاعبين: ${users.total}\n🔗 الإحالات: ${refs.total}\n⏳ الطلبات المعلقة: ${pending.total}`,
+            {
+              inline_keyboard: [
+                [{ text: "🔄 تحديث", callback_data: "stats" }],
+                [{ text: "⬅️ رجوع", callback_data: "home" }]
+              ]
+            }
+          );
+        }
+
+        if (q.data === "pending") {
+          const result = await env.DB.prepare(`
+            SELECT id, user_id, type, amount, created_at
+            FROM transactions
+            WHERE status = 'pending'
+            ORDER BY id DESC
+            LIMIT 10
+          `).all();
+
+          let output = "💳 الطلبات المعلقة:\n\n";
+
+          for (const item of result.results || []) {
+            output += `#${item.id}\nاللاعب: ${item.user_id}\nالنوع: ${item.type}\nالمبلغ: ${item.amount ?? "غير محدد"}\n\n`;
+          }
+
+          if (!result.results?.length) {
+            output += "لا توجد طلبات معلقة.";
+          }
+
+          await send(env, chatId, output, {
+            inline_keyboard: [
+              [{ text: "🔄 تحديث", callback_data: "pending" }],
+              [{ text: "⬅️ رجوع", callback_data: "home" }]
+            ]
+          });
+        }
+
+        if (q.data === "home") {
+          await adminMenu(env, chatId);
+        }
+
+        return new Response("OK");
+      }
+
+      const message = update.message;
       if (!message?.text) return new Response("OK");
 
       const chatId = message.chat.id;
@@ -93,43 +211,51 @@ export default {
           ? payload.slice(4)
           : null;
 
-        const isNew = await registerUser(env, user, referrer);
-
-        let welcome = `أهلاً وسهلاً ${user.first_name || ""} في ONYX 🖤\n\nاختر الخدمة التي تريدها من القائمة.`;
-
-        if (isNew && referrer && referrer !== userId) {
-          welcome += "\n\nتم تسجيل دخولك عبر رابط دعوة.";
-        }
-
-        await send(env, chatId, welcome);
-        return new Response("OK");
-      }
-
-      if (text === "/admin" && userId === String(env.ADMIN_ID)) {
-        const users = await env.DB.prepare(
-          "SELECT COUNT(*) AS total FROM users"
-        ).first();
-
-        const referrals = await env.DB.prepare(
-          "SELECT COUNT(*) AS total FROM referrals"
-        ).first();
-
-        const pending = await env.DB.prepare(
-          "SELECT COUNT(*) AS total FROM transactions WHERE status = 'pending'"
-        ).first();
+        await registerUser(env, user, referrer);
 
         await send(
           env,
           chatId,
-          `🛠 لوحة إدارة ONYX\n\n👥 عدد اللاعبين: ${users.total}\n🔗 عدد الإحالات: ${referrals.total}\n⏳ الطلبات المعلقة: ${pending.total}`
+          `أهلاً وسهلاً ${user.first_name || ""} في ONYX 🖤\n\nاختر الخدمة التي تريدها من القائمة:`
         );
+
+        return new Response("OK");
+      }
+
+      if (text === "/admin" && userId === String(env.ADMIN_ID)) {
+        await adminMenu(env, chatId);
+        return new Response("OK");
+      }
+
+      if (text.startsWith("/player ") && userId === String(env.ADMIN_ID)) {
+        const target = text.split(/\s+/)[1];
+
+        const player = await env.DB.prepare(`
+          SELECT user_id, first_name, username, referred_by, joined_at
+          FROM users WHERE user_id = ?
+        `).bind(target).first();
+
+        if (!player) {
+          await send(env, chatId, "لم يتم العثور على هذا اللاعب.");
+        } else {
+          const refs = await env.DB.prepare(
+            "SELECT COUNT(*) AS total FROM referrals WHERE inviter_id = ?"
+          ).bind(target).first();
+
+          await send(
+            env,
+            chatId,
+            `👤 بيانات اللاعب\n\nالاسم: ${player.first_name}\nID: ${player.user_id}\nUsername: ${player.username || "غير متوفر"}\nدعاه: ${player.referred_by || "لا يوجد"}\nالإحالات: ${refs.total}\nتاريخ التسجيل: ${player.joined_at}`
+          );
+        }
+
         return new Response("OK");
       }
 
       const replies = {
         "💳 شحن رصيد": "💳 خدمة الشحن قيد التجهيز. لا ترسل أي أموال قبل تأكيد الإدارة.",
-        "💸 سحب رصيد": "💸 خدمة السحب قيد التجهيز والتحقق.",
-        "🎁 كود هدية": "🎁 أرسل كود الهدية برسالة منفصلة.",
+        "💸 سحب رصيد": "💸 خدمة السحب قيد التجهيز.",
+        "🎁 كود هدية": "🎁 أكواد الهدايا غير مفعلة حالياً.",
         "📜 سجل العمليات": "📜 لا توجد عمليات مسجلة حالياً.",
         "🎮 ألعاب iChancy": "🎮 قسم الألعاب قيد التجهيز.",
         "🎡 عجلة الحظ": "🎡 عجلة الحظ قريباً.",
@@ -139,7 +265,7 @@ export default {
         "📲 تطبيق iChancy": "📲 روابط التطبيق الرسمية قريباً.",
         "🛡 تطبيق VPN": "🛡 إرشادات الاتصال قريباً.",
         "🎁 إهداء رصيد": "🎁 خدمة إهداء الرصيد قيد التجهيز.",
-        "📩 رسالة للإدارة": "📩 سيتم تفعيل استقبال الرسائل قريباً.",
+        "📩 رسالة للإدارة": "📩 استقبال الرسائل قيد التجهيز.",
         "📞 تواصل معنا": "📞 تواصل مع إدارة ONYX عبر قناة الدعم الرسمية.",
         "📋 الشروط والأحكام": "📋 الشروط والأحكام ستُنشر قبل إطلاق الخدمات."
       };
@@ -152,10 +278,8 @@ export default {
         await send(
           env,
           chatId,
-          `👥 نظام الإحالات ONYX\n\n🔗 رابط دعوتك:\nhttps://t.me/${env.BOT_USERNAME}?start=ref_${userId}\n\n👤 عدد الأشخاص الذين دعوتهم: ${count.total}`
+          `👥 نظام الإحالات ONYX\n\n🔗 رابط دعوتك:\nhttps://t.me/${env.BOT_USERNAME}?start=ref_${userId}\n\n👤 عدد دعوتك: ${count.total}`
         );
-      } else if (text.startsWith("🎁") && text !== "🎁 البونصات والعروض" && text !== "🎁 إهداء رصيد") {
-        await send(env, chatId, "🎁 لم يتم تفعيل أكواد الهدايا بعد.");
       } else {
         await send(env, chatId, replies[text] || "وصلتنا رسالتك 🖤");
       }
