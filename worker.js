@@ -281,12 +281,14 @@ export default {
           `👥 نظام الإحالات ONYX\n\n🔗 رابط دعوتك:\nhttps://t.me/${env.BOT_USERNAME}?start=ref_${userId}\n\n👤 عدد دعوتك: ${count.total}`
         );
       } else {
-        await send(env, chatId, replies[text] || "وصلتنا رسالتك 🖤");
+        await send(env, chatId, replies[text] || " بطيزك حط رسالتك 🖤");
       }
 
-      return new Response("OK");
-    } catch (error) {
-      return new Response("Internal Server Error", { status: 500 });
+    return new Response("OK");
+    } } catch (error) {
+  console.error("ONYX ERROR:", error.stack || error.message || error);
+  return new Response("Internal Server Error", { status: 500 });
+}
     }
   }
 };
